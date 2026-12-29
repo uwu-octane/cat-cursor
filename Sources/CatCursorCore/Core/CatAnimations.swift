@@ -32,6 +32,8 @@ public enum CatAnimations {
             return evalWalk(t)
         case .run:
             return evalRun(t)
+        case .jump:
+            return evaluateJump(progress: t)
         case .sit:
             return evalSit(t)
         case .loading:
@@ -480,6 +482,198 @@ public enum CatAnimations {
         v.tail.phase = -tau * q
         v.shadow.scale = 1.0 - 0.1 * a
         v.shadow.alpha = 1.0 - 0.15 * a
+        return v
+    }
+
+    // MARK: - 3b. Jump (Spine-wave quadruped leap: coil -> staggered launch -> gravity parabola -> two-stage cushioned landing)
+
+    /// Exact airborne window inside `CatClip.jump` (normalized progress `0...1`)
+    /// shared with `CatStateMachine` so horizontal ballistics align tightly with foot liftoff & touchdown.
+    public static let jumpTakeoffProgress: Double = 0.22
+    public static let jumpLandProgress: Double = 0.76
+
+    private static let jumpSeq: HermiteSequence = {
+        let base = over(idleZero) { p in
+            p.root.pivotY = 24.0
+        }
+        let crouch = over(base) { p in
+            p.root.squash = 0.86
+            p.root.pitch = 4.0 * deg
+            p.pelvis = .init(x: 0.6, y: 15.8, z: -19.0, roll: 2.0 * deg)
+            p.chest = .init(x: -0.4, y: 19.5, z: 10.5, roll: -2.0 * deg)
+            p.head = .init(x: 0, y: 41.0, z: 24.5, yaw: 0, pitch: -9.0 * deg, roll: 2.0 * deg)
+            p.earL = .init(pitch: 6.0 * deg, splay: 4.0 * deg)
+            p.earR = .init(pitch: 6.0 * deg, splay: 4.0 * deg)
+            p.legFL = .init(x: 10.0, y: 0, z: 13.5, curl: 0)
+            p.legFR = .init(x: -10.0, y: 0, z: 15.5, curl: 0)
+            p.legBL = .init(x: 10.8, y: 0, z: -15.5, curl: 0)
+            p.legBR = .init(x: -10.8, y: 0, z: -17.5, curl: 0)
+            p.tail.lift = 16.0 * deg
+            p.tail.curlUp = 30.0 * deg
+            p.tail.side = 7.0 * deg
+            p.eyes.open = 1.06
+        }
+        // Front paws already launching upward while hind legs drive hard off the ground
+        let pushOff = over(base) { p in
+            p.root.squash = 1.12
+            p.root.pitch = -8.0 * deg
+            p.pelvis = .init(x: 0.4, y: 21.5, z: -18.5, roll: 2.5 * deg)
+            p.chest = .init(x: -0.4, y: 35.5, z: 19.0, roll: -3.0 * deg)
+            p.head = .init(x: 0, y: 56.0, z: 28.5, yaw: 0, pitch: -4.0 * deg, roll: -1.5 * deg)
+            p.earL = .init(pitch: 16.0 * deg, splay: 7.0 * deg)
+            p.earR = .init(pitch: 14.0 * deg, splay: 6.0 * deg)
+            p.legFL = .init(x: 8.2, y: 18.0, z: 28.5, curl: 0.55)
+            p.legFR = .init(x: -8.6, y: 13.0, z: 25.0, curl: 0.45)
+            p.legBL = .init(x: 9.2, y: 0.5, z: -25.0, curl: 0.06)
+            p.legBR = .init(x: -9.2, y: 2.5, z: -28.0, curl: 0.12)
+            p.tail.lift = -4.0 * deg
+            p.tail.curlUp = 20.0 * deg
+            p.tail.ground = 0.0
+            p.eyes.open = 1.10
+        }
+        // Full athletic stretch ascending into the arc
+        let ascend = over(base) { p in
+            p.root.squash = 1.07
+            p.root.pitch = -9.0 * deg
+            p.pelvis = .init(x: 0.3, y: 27.0, z: -21.5, roll: 2.0 * deg)
+            p.chest = .init(x: -0.3, y: 33.5, z: 19.5, roll: -2.5 * deg)
+            p.head = .init(x: 0, y: 54.5, z: 30.0, yaw: 0, pitch: 1.0 * deg, roll: -1.0 * deg)
+            p.earL = .init(pitch: 19.0 * deg, splay: 8.0 * deg)
+            p.earR = .init(pitch: 17.0 * deg, splay: 7.0 * deg)
+            p.legFL = .init(x: 8.0, y: 14.0, z: 36.0, curl: 0.48)
+            p.legFR = .init(x: -8.4, y: 10.5, z: 32.5, curl: 0.58)
+            p.legBL = .init(x: 8.8, y: 6.5, z: -34.0, curl: 0.22)
+            p.legBR = .init(x: -8.8, y: 9.5, z: -30.5, curl: 0.35)
+            p.tail.lift = -10.0 * deg
+            p.tail.curlUp = 18.0 * deg
+            p.tail.ground = 0.0
+            p.eyes.open = 1.08
+        }
+        // Buoyant weightless apex arch (pelvis catches up to chest height, hind legs curl neatly)
+        let apex = over(base) { p in
+            p.root.squash = 1.02
+            p.root.pitch = 0.0
+            p.pelvis = .init(x: 0, y: 31.0, z: -18.5, roll: 0)
+            p.chest = .init(x: 0, y: 30.0, z: 17.5, roll: 0)
+            p.head = .init(x: 0, y: 51.5, z: 29.5, yaw: 0, pitch: 4.0 * deg, roll: 0)
+            p.earL = .init(pitch: 14.0 * deg, splay: 6.0 * deg)
+            p.earR = .init(pitch: 14.0 * deg, splay: 6.0 * deg)
+            p.legFL = .init(x: 8.4, y: 10.0, z: 30.0, curl: 0.52)
+            p.legFR = .init(x: -8.4, y: 12.5, z: 27.0, curl: 0.60)
+            p.legBL = .init(x: 8.8, y: 13.5, z: -24.0, curl: 0.72)
+            p.legBR = .init(x: -8.8, y: 11.0, z: -21.5, curl: 0.62)
+            p.tail.lift = 14.0 * deg
+            p.tail.curlUp = 42.0 * deg
+            p.tail.ground = 0.0
+            p.eyes.open = 1.08
+        }
+        // Descending: chest drops first while pelvis rides high; front paws extend staggered toward target
+        let descend = over(base) { p in
+            p.root.squash = 1.05
+            p.root.pitch = 8.0 * deg
+            p.pelvis = .init(x: -0.3, y: 32.5, z: -15.5, roll: -2.0 * deg)
+            p.chest = .init(x: 0.3, y: 24.5, z: 17.5, roll: 2.0 * deg)
+            p.head = .init(x: 0, y: 46.5, z: 27.5, yaw: 0, pitch: 7.0 * deg, roll: 1.5 * deg)
+            p.earL = .init(pitch: 10.0 * deg, splay: 5.0 * deg)
+            p.earR = .init(pitch: 12.0 * deg, splay: 5.0 * deg)
+            p.legFL = .init(x: 9.2, y: 1.5, z: 30.5, curl: 0.08)
+            p.legFR = .init(x: -9.2, y: 4.0, z: 27.5, curl: 0.18)
+            p.legBL = .init(x: 9.4, y: 11.0, z: -15.5, curl: 0.52)
+            p.legBR = .init(x: -9.4, y: 8.0, z: -13.0, curl: 0.42)
+            p.tail.lift = 44.0 * deg
+            p.tail.curlUp = 46.0 * deg
+            p.tail.ground = 0.15
+            p.eyes.open = 1.04
+        }
+        // Stage 1 landing: front paws plant & absorb impact while pelvis finishes descending
+        let frontTouch = over(base) { p in
+            p.root.squash = 0.90
+            p.root.pitch = 3.0 * deg
+            p.pelvis = .init(x: -0.4, y: 24.0, z: -15.5, roll: -1.5 * deg)
+            p.chest = .init(x: 0.3, y: 20.5, z: 16.0, roll: 1.5 * deg)
+            p.head = .init(x: 0, y: 43.0, z: 25.5, yaw: 0, pitch: 6.0 * deg, roll: 1.0 * deg)
+            p.earL = .init(pitch: 11.0 * deg, splay: 6.0 * deg)
+            p.earR = .init(pitch: 11.0 * deg, splay: 6.0 * deg)
+            p.legFL = .init(x: 10.2, y: 0, z: 22.5, curl: 0)
+            p.legFR = .init(x: -10.2, y: 0, z: 20.0, curl: 0)
+            p.legBL = .init(x: 10.4, y: 1.5, z: -15.0, curl: 0.06)
+            p.legBR = .init(x: -10.4, y: 0, z: -16.5, curl: 0)
+            p.tail.lift = 60.0 * deg
+            p.tail.curlUp = 56.0 * deg
+            p.tail.ground = 0.85
+        }
+        // Stage 2 landing: pelvis bottoms out softly while chest is already beginning to rebound
+        let settleSquash = over(base) { p in
+            p.root.squash = 0.89
+            p.root.pitch = 0.0
+            p.pelvis = .init(x: 0, y: 20.5, z: -16.5, roll: 0)
+            p.chest = .init(x: 0, y: 23.0, z: 15.0, roll: 0)
+            p.head = .init(x: 0, y: 44.5, z: 24.5, yaw: 0, pitch: 5.0 * deg, roll: 0)
+            p.earL = .init(pitch: 9.0 * deg, splay: 4.5 * deg)
+            p.earR = .init(pitch: 9.0 * deg, splay: 4.5 * deg)
+            p.legFL = .init(x: 10.2, y: 0, z: 19.5, curl: 0)
+            p.legFR = .init(x: -10.2, y: 0, z: 19.0, curl: 0)
+            p.legBL = .init(x: 10.4, y: 0, z: -16.5, curl: 0)
+            p.legBR = .init(x: -10.4, y: 0, z: -16.5, curl: 0)
+            p.tail.lift = 68.0 * deg
+            p.tail.curlUp = 60.0 * deg
+            p.tail.ground = 1.0
+        }
+        let rebound = over(base) { p in
+            p.root.squash = 1.02
+            p.pelvis.y = 29.0
+            p.chest.y = 31.0
+            p.head.y = 54.5
+            p.head.pitch = -2.0 * deg
+            p.tail.lift = 56.0 * deg
+            p.tail.curlUp = 58.0 * deg
+        }
+        return HermiteSequence(
+            [
+                Keyframe(0.00, base),
+                Keyframe(0.14, crouch),
+                Keyframe(jumpTakeoffProgress, pushOff),
+                Keyframe(0.35, ascend),
+                Keyframe(0.50, apex),
+                Keyframe(0.65, descend),
+                Keyframe(jumpLandProgress, frontTouch, hit: true),
+                Keyframe(0.83, settleSquash),
+                Keyframe(0.92, rebound),
+                Keyframe(1.00, base)
+            ],
+            lag: [.tail: 0.045, .earL: 0.03, .earR: 0.03]
+        )
+    }()
+
+    /// Evaluates the fluid 3D quadruped jump clip with an exact gravity parabola (`4 * u * (1 - u)`).
+    /// `CatRenderer.drawShadow` automatically keeps the softened shadow grounded underneath at `y = 0`.
+    public static func evaluateJump(
+        progress rawQ: Double,
+        peakHeight: Double = 46.0,
+        mirrorLead: Bool = false
+    ) -> CatPose {
+        let q = clamp(rawQ, 0.0, 1.0)
+        var v = jumpSeq.evaluate(q)
+        if mirrorLead {
+            v = v.mirroredX()
+        }
+
+        // Exact gravity parabola from liftoff (`jumpTakeoffProgress`) to front-paw touchdown (`jumpLandProgress`)
+        let airFactor: Double
+        if q > jumpTakeoffProgress && q < jumpLandProgress {
+            let u = (q - jumpTakeoffProgress) / (jumpLandProgress - jumpTakeoffProgress)
+            airFactor = max(0.0, 4.0 * u * (1.0 - u))
+        } else {
+            airFactor = 0.0
+        }
+
+        let clampedPeak = max(16.0, min(68.0, peakHeight))
+        v.root.y = clampedPeak * airFactor
+        v.tail.wave = 0.16 * airFactor
+        v.tail.phase = -tau * q * 1.5
+        v.tail.side += 9.0 * deg * sinTau(q) * airFactor
+        v.shadow.alpha = 1.0 - 0.38 * airFactor
+        v.shadow.scale = 1.0 - 0.18 * airFactor
         return v
     }
 

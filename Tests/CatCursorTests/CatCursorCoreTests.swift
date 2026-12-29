@@ -5,8 +5,8 @@ import CoreGraphics
 
 final class CatCursorCoreTests: XCTestCase {
 
-    func testAll17ClipsEvaluateCleanlyAcrossFullPhase() {
-        XCTAssertEqual(CatClip.allCases.count, 17)
+    func testAll18ClipsEvaluateCleanlyAcrossFullPhase() {
+        XCTAssertEqual(CatClip.allCases.count, 18)
         for clip in CatClip.allCases {
             for frame in 0..<clip.frameCount {
                 let t = Double(frame) / Double(max(1, clip.frameCount - 1))
@@ -577,7 +577,7 @@ final class CatCursorCoreTests: XCTestCase {
         }
 
         for coat in CatCoat.allCases {
-            for clip in [CatClip.walk, .meow, .purrAndTurn, .spinAndFall, .loading, .sleep, .roll] {
+            for clip in [CatClip.walk, .jump, .meow, .purrAndTurn, .spinAndFall, .loading, .sleep, .roll] {
                 let pose = CatAnimations.evaluate(clip: clip, progress: 0.45)
                 ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
                 CatRenderer.draw(
@@ -1465,5 +1465,501 @@ final class CatCursorCoreTests: XCTestCase {
         XCTAssertFalse(en.reactionAvoidTyping.isEmpty)
         XCTAssertNotEqual(zh.reactionAvoidTyping, en.reactionAvoidTyping)
         XCTAssertNotEqual(zh.grantAccessibility, en.grantAccessibility)
+    }
+
+    func testJumpAnimationSpineWaveGravityParabolaAndAsymmetry() {
+        let crouch = CatAnimations.evaluateJump(progress: 0.14, peakHeight: 50.0)
+        XCTAssertEqual(crouch.root.pivotY, 24.0, accuracy: 0.01, "Jump should pivot around torso center of mass")
+        XCTAssertEqual(crouch.root.y, 0.0, accuracy: 0.01)
+        XCTAssertLessThan(crouch.root.squash, 0.90, "Takeoff anticipation should coil down")
+        XCTAssertLessThan(crouch.pelvis.y, 18.0, "Crouch should drop pelvis low before launch")
+
+        // Staggered feline launch: chest rockets upward and front paws lift BEFORE hind paws leave ground
+        let launch = CatAnimations.evaluateJump(progress: CatAnimations.jumpTakeoffProgress, peakHeight: 50.0)
+        XCTAssertGreaterThan(launch.chest.y, launch.pelvis.y + 10.0, "Chest should lead upward on takeoff spine wave")
+        XCTAssertGreaterThan(launch.legFL.y, launch.legBL.y + 12.0, "Front paws should lift while hind legs drive off")
+        XCTAssertNotEqual(launch.legFL.y, launch.legFR.y, accuracy: 1.0, "Leading/trailing front paws should stagger naturally")
+
+        // Exact gravity parabola 4*u*(1-u): quarter-flight = 75% peak, midpoint = 100% peak
+        let span = CatAnimations.jumpLandProgress - CatAnimations.jumpTakeoffProgress
+        let quarterT = CatAnimations.jumpTakeoffProgress + span * 0.25
+        let apexT = CatAnimations.jumpTakeoffProgress + span * 0.50
+        let quarter = CatAnimations.evaluateJump(progress: quarterT, peakHeight: 52.0)
+        let apex = CatAnimations.evaluateJump(progress: apexT, peakHeight: 52.0)
+        XCTAssertEqual(quarter.root.y, 52.0 * 0.75, accuracy: 0.25, "Quarter-flight lift should follow exact gravity parabola")
+        XCTAssertEqual(apex.root.y, 52.0, accuracy: 0.25, "Apex should reach configured peakHeight")
+        XCTAssertLessThan(apex.shadow.alpha, 0.70, "Airborne shadow should soften at apex")
+        XCTAssertLessThan(apex.shadow.scale, 0.88, "Airborne shadow should contract slightly at apex")
+        XCTAssertEqual(apex.tail.ground, 0.0, accuracy: 0.05, "Tail should float freely while airborne")
+
+        let lowHopApex = CatAnimations.evaluateJump(progress: apexT, peakHeight: 28.0)
+        XCTAssertLessThan(lowHopApex.root.y, apex.root.y - 20.0, "Jump apex should scale dynamically with peakHeight")
+
+        // Descending spine wave: chest dips toward landing while pelvis rides high
+        let descend = CatAnimations.evaluateJump(progress: 0.65, peakHeight: 52.0)
+        XCTAssertGreaterThan(descend.pelvis.y, descend.chest.y + 5.0, "Pelvis should trail above chest during descent")
+
+        // Two-stage overlapping landing: front paws cushion first, then pelvis settles as chest begins rebounding
+        let frontTouch = CatAnimations.evaluateJump(progress: CatAnimations.jumpLandProgress, peakHeight: 52.0)
+        let settle = CatAnimations.evaluateJump(progress: 0.83, peakHeight: 52.0)
+        XCTAssertEqual(frontTouch.root.y, 0.0, accuracy: 0.01)
+        XCTAssertLessThan(settle.root.squash, 0.92, "Landing should cushion with elastic squash")
+        XCTAssertLessThan(settle.pelvis.y, frontTouch.pelvis.y, "Pelvis should finish settling after front-paw contact")
+        XCTAssertGreaterThan(settle.chest.y, frontTouch.chest.y, "Chest should begin rebounding while pelvis bottoms out")
+
+        let finish = CatAnimations.evaluateJump(progress: 1.0, peakHeight: 52.0)
+        XCTAssertEqual(finish.root.y, 0.0, accuracy: 0.01)
+        XCTAssertEqual(finish.root.squash, 1.0, accuracy: 0.02)
+
+        // Mirrored lead alternates leading front paw cleanly
+        let mirroredLaunch = CatAnimations.evaluateJump(
+            progress: CatAnimations.jumpTakeoffProgress,
+            peakHeight: 50.0,
+            mirrorLead: true
+        )
+        XCTAssertEqual(mirroredLaunch.legFR.y, launch.legFL.y, accuracy: 0.01)
+        XCTAssertEqual(mirroredLaunch.legFL.y, launch.legFR.y, accuracy: 0.01)
+    }
+
+    func testDockGeometryPerchAlignmentAndEstimatedDockLayout() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let bottomVisible = CGRect(x: 0, y: 74, width: 1440, height: 801)
+        let ppu = 46.0
+
+        // 1. Estimated bottom Dock layout creates centered icons inside the Dock strip
+        let estBottom = CornerPlayGeometry.buildEstimatedDockLayout(
+            screenFrame: screen,
+            visibleFrame: bottomVisible,
+            orientation: .bottom,
+            tileSize: 54,
+            iconCount: 10
+        )
+        XCTAssertNotNil(estBottom)
+        if let estBottom {
+            XCTAssertEqual(estBottom.icons.count, 10)
+            XCTAssertEqual(estBottom.dockRect.minY, 0.0, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(estBottom.dockRect.maxY, bottomVisible.minY + 0.5)
+            for idx in 1..<estBottom.icons.count {
+                XCTAssertGreaterThan(estBottom.icons[idx].frame.minX, estBottom.icons[idx - 1].frame.maxX)
+            }
+            let sampleIcon = estBottom.icons[5]
+            let perch = CornerPlayGeometry.dockIconPerchCenter(
+                for: sampleIcon,
+                orientation: .bottom,
+                screenFrame: screen,
+                pixelsPerUnit: ppu
+            )
+            let pawY = Double(perch.y) - ppu * CatProjection.renderAnchorYFactor
+            XCTAssertEqual(Double(perch.x), Double(sampleIcon.frame.midX), accuracy: 1.5)
+            XCTAssertEqual(pawY, Double(sampleIcon.frame.maxY), accuracy: 5.0, "Standing paws should rest right on top of the Dock icon")
+        }
+
+        // 2. Left & right vertical Dock layouts also produce valid on-screen perches
+        let leftVisible = CGRect(x: 72, y: 0, width: 1368, height: 875)
+        let estLeft = CornerPlayGeometry.buildEstimatedDockLayout(
+            screenFrame: screen,
+            visibleFrame: leftVisible,
+            orientation: .left,
+            tileSize: 52,
+            iconCount: 8
+        )
+        XCTAssertNotNil(estLeft)
+        if let firstLeft = estLeft?.icons.first {
+            let leftPerch = CornerPlayGeometry.dockIconPerchCenter(
+                for: firstLeft,
+                orientation: .left,
+                screenFrame: screen,
+                pixelsPerUnit: ppu
+            )
+            XCTAssertTrue(screen.contains(leftPerch))
+        }
+
+        // 3. Auto-hidden Dock (no visible inset) returns nil cleanly
+        let hiddenDock = CornerPlayGeometry.buildEstimatedDockLayout(
+            screenFrame: screen,
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
+            orientation: .bottom,
+            tileSize: 54,
+            iconCount: 10
+        )
+        XCTAssertNil(hiddenDock)
+
+        // 4. Hop sequence visits multiple distinct icons back and forth without self-repeats
+        var rng = CornerPRNG(seed: 42)
+        let seq = CornerPlayGeometry.buildDockHopSequence(iconCount: 9, startIndex: 7, hopCount: 6, rng: &rng)
+        XCTAssertEqual(seq.count, 7)
+        XCTAssertGreaterThanOrEqual(Set(seq).count, 3)
+        var sawPositiveStep = false
+        var sawNegativeStep = false
+        for i in 1..<seq.count {
+            let delta = seq[i] - seq[i - 1]
+            XCTAssertNotEqual(delta, 0, "Consecutive hops should move to a different Dock icon")
+            if delta > 0 { sawPositiveStep = true }
+            if delta < 0 { sawNegativeStep = true }
+        }
+        XCTAssertTrue(sawPositiveStep && sawNegativeStep, "Multi-hop sequence should hop back and forth across Dock icons")
+    }
+
+    func testCornerRestDockHoppingHopsBackAndForthWithAlignedBallisticsAndReturns() {
+        let ppu = 46.0
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 74, width: 1440, height: 801)
+        let corner = CatStateMachine.cornerAnchor(in: visible, pixelsPerUnit: ppu)
+        let layout = CornerPlayGeometry.buildEstimatedDockLayout(
+            screenFrame: screen,
+            visibleFrame: visible,
+            orientation: .bottom,
+            tileSize: 54,
+            iconCount: 10
+        )!
+        let env = CornerEnvironment(
+            screenVisibleFrame: visible,
+            screenFrame: screen,
+            dockOrientation: .bottom,
+            dockRect: layout.dockRect,
+            dockIcons: layout.icons
+        )
+
+        let sm = CatStateMachine(
+            initialPosition: corner,
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: env,
+            cornerSeed: 2026
+        )
+        sm.updatePointer(CGPoint(x: 320, y: 640), followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+
+        XCTAssertTrue(sm.triggerCornerActivity(.dockHopping))
+        XCTAssertEqual(sm.cornerActivity, .dockHopping)
+
+        let dt = 1.0 / 60.0
+        var jumpTransitions = 0
+        var prevWasJump = false
+        var visitedIconIndices: Set<Int> = []
+        var sawReturnToResting = false
+        var maxAirborneRootY = 0.0
+        var prevJumpPos: CGPoint?
+        var prevJumpTravelVec: CGVector?
+
+        for _ in 0..<(20 * 60) {
+            let snap = sm.tick(dt: dt)
+            XCTAssertTrue(snap.soundCues.isEmpty, "Dock hopping play must stay silent")
+            let isJump = (snap.clip == .jump)
+            if isJump && !prevWasJump {
+                jumpTransitions += 1
+                prevJumpPos = snap.position
+                prevJumpTravelVec = nil
+            }
+            if isJump {
+                maxAirborneRootY = max(maxAirborneRootY, snap.pose.root.y)
+                // Verify pre-jump aiming already aligned body yaw closely before takeoff
+                let isAirborne = snap.progress > CatAnimations.jumpTakeoffProgress + 0.04
+                    && snap.progress < CatAnimations.jumpLandProgress - 0.04
+                if isAirborne, let prevPos = prevJumpPos {
+                    let stepDx = Double(snap.position.x - prevPos.x)
+                    let stepDy = Double(snap.position.y - prevPos.y)
+                    let stepLen = hypot(stepDx, stepDy)
+                    if stepLen > 0.5 {
+                        let travelYaw = atan2(stepDx, -stepDy)
+                        let yawErr = abs(CatStateMachine.shortestAngleDelta(from: snap.yaw, to: travelYaw))
+                        XCTAssertLessThan(yawErr, 0.36, "Cat should already face its jump heading cleanly in flight (yawErr=\(yawErr))")
+                        if let prevVec = prevJumpTravelVec {
+                            let dot = Double(prevVec.dx) * stepDx + Double(prevVec.dy) * stepDy
+                            XCTAssertGreaterThan(dot, 0.0, "Airborne ballistic travel must stay forward without stalling/reversing")
+                        }
+                        prevJumpTravelVec = CGVector(dx: stepDx, dy: stepDy)
+                    }
+                }
+                prevJumpPos = snap.position
+            } else {
+                prevJumpPos = nil
+                prevJumpTravelVec = nil
+            }
+            prevWasJump = isJump
+
+            if snap.cornerActivity == .dockHopping && !isJump {
+                for (idx, icon) in layout.icons.enumerated() {
+                    let expected = CornerPlayGeometry.dockIconPerchCenter(
+                        for: icon,
+                        orientation: .bottom,
+                        screenFrame: screen,
+                        pixelsPerUnit: ppu
+                    )
+                    if hypot(Double(snap.position.x - expected.x), Double(snap.position.y - expected.y)) < 6.0 {
+                        visitedIconIndices.insert(idx)
+                    }
+                }
+            }
+
+            if jumpTransitions >= 4 && snap.cornerActivity == .resting && sm.isSettledAtCanonicalPerch {
+                sawReturnToResting = true
+                break
+            }
+        }
+
+        XCTAssertGreaterThanOrEqual(jumpTransitions, 5, "Should leap onto Dock, hop back and forth across icons, and jump off")
+        XCTAssertGreaterThan(maxAirborneRootY, 24.0, "Jumps must lift visibly in 3D above the Dock")
+        XCTAssertGreaterThanOrEqual(visitedIconIndices.count, 3, "Cat should perch on at least 3 distinct Dock icons (visited=\(visitedIconIndices))")
+        XCTAssertTrue(sawReturnToResting, "Cat should finish Dock hopping and settle back in the bottom-right corner")
+        XCTAssertEqual(sm.position.x, corner.x, accuracy: 3.0)
+        XCTAssertEqual(sm.position.y, corner.y, accuracy: 3.0)
+    }
+
+    func testCornerRestDockHoppingYieldsWhenPointerEntersDock() {
+        let ppu = 46.0
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 74, width: 1440, height: 801)
+        let corner = CatStateMachine.cornerAnchor(in: visible, pixelsPerUnit: ppu)
+        let layout = CornerPlayGeometry.buildEstimatedDockLayout(
+            screenFrame: screen,
+            visibleFrame: visible,
+            orientation: .bottom,
+            tileSize: 54,
+            iconCount: 8
+        )!
+        let env = CornerEnvironment(
+            screenVisibleFrame: visible,
+            screenFrame: screen,
+            dockOrientation: .bottom,
+            dockRect: layout.dockRect,
+            dockIcons: layout.icons
+        )
+
+        let sm = CatStateMachine(
+            initialPosition: corner,
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: env,
+            cornerSeed: 77
+        )
+        sm.updatePointer(CGPoint(x: 400, y: 600), followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+        XCTAssertTrue(sm.triggerCornerActivity(.dockHopping))
+
+        let dt = 1.0 / 60.0
+        var landedOnDock = false
+        for _ in 0..<240 {
+            let snap = sm.tick(dt: dt)
+            if snap.cornerActivity == .dockHopping && snap.clip != .jump && snap.position.y < visible.minY + 35.0 {
+                landedOnDock = true
+                break
+            }
+        }
+        XCTAssertTrue(landedOnDock, "Cat should land on a Dock icon first")
+
+        let dockHover = CGPoint(x: layout.dockRect.midX, y: layout.dockRect.midY)
+        sm.updatePointer(dockHover, followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+
+        var exitedDockCleanly = false
+        for _ in 0..<240 {
+            let snap = sm.tick(dt: dt)
+            if snap.cornerActivity == .resting && snap.position.y >= visible.minY + 45.0 {
+                exitedDockCleanly = true
+                break
+            }
+        }
+        XCTAssertTrue(exitedDockCleanly, "Cat must promptly yield and hop off the Dock when user pointer enters Dock")
+    }
+
+    func testCornerRestAutonomousDirectorAlternatesDockPlayRespectsToggleAndHiddenDock() {
+        let ppu = 46.0
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 74, width: 1440, height: 801)
+        let corner = CatStateMachine.cornerAnchor(in: visible, pixelsPerUnit: ppu)
+        let layout = CornerPlayGeometry.buildEstimatedDockLayout(
+            screenFrame: screen,
+            visibleFrame: visible,
+            orientation: .bottom,
+            tileSize: 54,
+            iconCount: 8
+        )!
+        let visibleDockEnv = CornerEnvironment(
+            screenVisibleFrame: visible,
+            screenFrame: screen,
+            dockOrientation: .bottom,
+            dockRect: layout.dockRect,
+            dockIcons: layout.icons
+        )
+
+        // 1. Autonomous play enabled with visible Dock enters Dock hopping silently & returns to corner
+        let activeSM = CatStateMachine(
+            initialPosition: corner,
+            config: CatBehaviorConfig(idleSleepEnabled: true, cornerPlayEnabled: true),
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: visibleDockEnv,
+            cornerSeed: 99
+        )
+        activeSM.updatePointer(CGPoint(x: 240, y: 660), followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+
+        let dt = 1.0 / 30.0
+        var sawDockHopping = false
+        var sawRestingAfterHop = false
+        for _ in 0..<(32 * 30) {
+            let snap = activeSM.tick(dt: dt)
+            XCTAssertTrue(snap.soundCues.isEmpty)
+            if snap.cornerActivity == .dockHopping {
+                sawDockHopping = true
+            } else if sawDockHopping && snap.cornerActivity == .resting && activeSM.isSettledAtCanonicalPerch {
+                sawRestingAfterHop = true
+                break
+            }
+        }
+        XCTAssertTrue(sawDockHopping, "Autonomous corner rest should launch Dock hopping when Dock is visible")
+        XCTAssertTrue(sawRestingAfterHop, "Cat should return to resting at the corner after finishing Dock hopping")
+
+        // 2. Hidden Dock stays peacefully in resting mode without errors
+        let hiddenDockEnv = CornerEnvironment(
+            screenVisibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875),
+            screenFrame: screen,
+            dockOrientation: .bottom,
+            dockRect: nil,
+            dockIcons: []
+        )
+        let hiddenSM = CatStateMachine(
+            initialPosition: corner,
+            config: CatBehaviorConfig(idleSleepEnabled: true, cornerPlayEnabled: true),
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: hiddenDockEnv,
+            cornerSeed: 99
+        )
+        for _ in 0..<(20 * 30) {
+            let snap = hiddenSM.tick(dt: dt)
+            XCTAssertEqual(snap.cornerActivity, .resting, "Hidden Dock must stay cleanly in resting mode")
+            XCTAssertEqual(snap.position.x, corner.x, accuracy: 2.0)
+            XCTAssertEqual(snap.position.y, corner.y, accuracy: 2.0)
+        }
+
+        // 3. Disabling cornerPlayEnabled keeps cat quietly anchored in the corner even when Dock is visible
+        let quietSM = CatStateMachine(
+            initialPosition: corner,
+            config: CatBehaviorConfig(idleSleepEnabled: true, cornerPlayEnabled: false),
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: visibleDockEnv,
+            cornerSeed: 99
+        )
+        for _ in 0..<(20 * 30) {
+            let snap = quietSM.tick(dt: dt)
+            XCTAssertEqual(snap.cornerActivity, .resting)
+            XCTAssertEqual(snap.position.x, corner.x, accuracy: 2.0)
+            XCTAssertEqual(snap.position.y, corner.y, accuracy: 2.0)
+        }
+    }
+
+    func testCornerRestDockHoppingInterruptsCleanlyOnRecallShakeTypingAvoidanceAndModeSwitch() {
+        let ppu = 46.0
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 74, width: 1440, height: 801)
+        let corner = CatStateMachine.cornerAnchor(in: visible, pixelsPerUnit: ppu)
+        let layout = CornerPlayGeometry.buildEstimatedDockLayout(
+            screenFrame: screen,
+            visibleFrame: visible,
+            orientation: .bottom,
+            tileSize: 54,
+            iconCount: 8
+        )!
+        let env = CornerEnvironment(
+            screenVisibleFrame: visible,
+            screenFrame: screen,
+            dockOrientation: .bottom,
+            dockRect: layout.dockRect,
+            dockIcons: layout.icons
+        )
+        let dt = 1.0 / 60.0
+
+        // 1. Fast wide recall shake interrupts Dock hopping immediately and enters head tracking
+        let shakeSM = CatStateMachine(
+            initialPosition: corner,
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: env,
+            cornerSeed: 7
+        )
+        shakeSM.updatePointer(CGPoint(x: 400, y: 600), followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+        XCTAssertTrue(shakeSM.triggerCornerActivity(.dockHopping))
+        for _ in 0..<25 { _ = shakeSM.tick(dt: dt) }
+        XCTAssertEqual(shakeSM.cornerActivity, .dockHopping)
+
+        var enteredRecallTracking = false
+        for i in 1...45 {
+            let t = Double(i) * dt
+            let x = 520.0 + sin(t * .pi * 2.0 * 2.8) * 165.0
+            shakeSM.updatePointer(CGPoint(x: x, y: 500), followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+            let snap = shakeSM.tick(dt: dt)
+            if shakeSM.isFascinatedTracking {
+                enteredRecallTracking = true
+                XCTAssertEqual(snap.cornerActivity, .resting)
+                break
+            }
+        }
+        XCTAssertTrue(enteredRecallTracking, "Wide recall shake must interrupt active Dock play immediately")
+
+        // 2. Switching followMode back to .onPointer immediately cancels Dock hopping
+        let switchSM = CatStateMachine(
+            initialPosition: corner,
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: env,
+            cornerSeed: 8
+        )
+        switchSM.updatePointer(CGPoint(x: 400, y: 600), followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+        XCTAssertTrue(switchSM.triggerCornerActivity(.dockHopping))
+        _ = switchSM.tick(dt: dt)
+        switchSM.updatePointer(CGPoint(x: 420, y: 500), followMode: .onPointer, pixelsPerUnit: ppu, cornerAnchor: corner)
+        let afterSwitch = switchSM.tick(dt: dt)
+        XCTAssertEqual(afterSwitch.cornerActivity, .resting)
+
+        // 3. Overlapping typing input box interrupts Dock hopping cleanly
+        let typingSM = CatStateMachine(
+            initialPosition: corner,
+            followMode: .cornerRest,
+            pixelsPerUnit: ppu,
+            cornerAnchor: corner,
+            cornerEnvironment: env,
+            cornerSeed: 9
+        )
+        typingSM.updatePointer(CGPoint(x: 400, y: 600), followMode: .cornerRest, pixelsPerUnit: ppu, cornerAnchor: corner)
+        XCTAssertTrue(typingSM.triggerCornerActivity(.dockHopping))
+        for _ in 0..<15 { _ = typingSM.tick(dt: dt) }
+        let overlapBox = CGRect(x: typingSM.position.x - 100, y: typingSM.position.y - 24, width: 200, height: 60)
+        typingSM.handleTypingAvoidance(TypingAvoidanceZone(exclusionRect: overlapBox, screenVisibleFrame: visible))
+        let afterTyping = typingSM.tick(dt: dt)
+        XCTAssertTrue(afterTyping.isAvoidingTypingInput)
+        XCTAssertEqual(afterTyping.cornerActivity, .resting)
+    }
+
+    @MainActor
+    func testCornerPlaySettingPersistenceAndBilingualStrings() {
+        let suiteName = "catcursor.tests.cornerplay.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Failed to create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertTrue(settings.cornerPlayEnabled, "Dock play should default to enabled")
+        var observed: [Bool] = []
+        var cancellables: Set<AnyCancellable> = []
+        settings.didChange
+            .sink { observed.append(settings.cornerPlayEnabled) }
+            .store(in: &cancellables)
+        settings.cornerPlayEnabled = false
+        XCTAssertEqual(observed, [false])
+        XCTAssertFalse(AppSettings(defaults: defaults).cornerPlayEnabled)
+
+        let zh = AppStrings(language: .zhHans)
+        let en = AppStrings(language: .en)
+        XCTAssertNotEqual(zh.cornerPlayDockHop, en.cornerPlayDockHop)
+        XCTAssertNotEqual(zh.cornerPlayAuto, en.cornerPlayAuto)
+        XCTAssertEqual(CatClip.jump.localizedName(in: .zhHans), "跳跃")
+        XCTAssertEqual(CatClip.jump.localizedName(in: .en), "Jump")
     }
 }

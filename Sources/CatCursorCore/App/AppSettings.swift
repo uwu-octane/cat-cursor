@@ -30,6 +30,7 @@ public final class AppSettings: ObservableObject {
         static let reactToScroll = "catcursor.reactToScroll"
         static let idleSleepEnabled = "catcursor.idleSleepEnabled"
         static let avoidTypingInput = "catcursor.avoidTypingInput"
+        static let cornerPlayEnabled = "catcursor.cornerPlayEnabled"
         static let showBones = "catcursor.showBones"
     }
 
@@ -168,6 +169,13 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    @Published public var cornerPlayEnabled: Bool {
+        didSet {
+            defaults.set(cornerPlayEnabled, forKey: Keys.cornerPlayEnabled)
+            didChange.send()
+        }
+    }
+
     @Published public var showBones: Bool {
         didSet {
             defaults.set(showBones, forKey: Keys.showBones)
@@ -220,6 +228,7 @@ public final class AppSettings: ObservableObject {
         self.reactToScroll = defaults.object(forKey: Keys.reactToScroll) as? Bool ?? true
         self.idleSleepEnabled = defaults.object(forKey: Keys.idleSleepEnabled) as? Bool ?? true
         self.avoidTypingInput = defaults.object(forKey: Keys.avoidTypingInput) as? Bool ?? true
+        self.cornerPlayEnabled = defaults.object(forKey: Keys.cornerPlayEnabled) as? Bool ?? true
         self.showBones = defaults.object(forKey: Keys.showBones) as? Bool ?? false
     }
 

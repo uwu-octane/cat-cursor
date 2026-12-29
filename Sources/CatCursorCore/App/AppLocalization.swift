@@ -58,6 +58,9 @@ public struct AppStrings: Sendable {
     public var sizeLabel: String { pick("尺寸", "Size") }
     public var reset: String { pick("重置", "Reset") }
     public var targetDot: String { pick("目标点", "Target dot") }
+    public var cornerPlayTitle: String { pick("角落玩耍", "Corner play") }
+    public var cornerPlayAuto: String { pick("Dock 漫游", "Dock play") }
+    public var cornerPlayDockHop: String { pick("跳 Dock", "Hop Dock") }
 
     // MARK: - Sound Effects & Reactions
 
@@ -133,6 +136,7 @@ extension CatClip {
         case .idle: return "待机"
         case .walk: return "行走"
         case .run: return "奔跑"
+        case .jump: return "跳跃"
         case .sit: return "坐下"
         case .loading: return "加载"
         case .lieDown: return "趴下"

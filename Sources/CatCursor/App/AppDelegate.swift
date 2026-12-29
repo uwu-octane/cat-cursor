@@ -13,6 +13,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let pointerDotWindow = PointerDotWindow()
     private let inputMonitor = InputMonitor()
     private let focusedInputMonitor = FocusedInputMonitor()
+    private let dockMonitor = DockMonitor()
     private let volumeMonitor = VolumeMonitor()
     private let soundEngine = SoundEngine()
     private var inspectorController: MechanismInspectorWindowController?
@@ -33,11 +34,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 reactToShake: settings.reactToShake,
                 reactToScroll: settings.reactToScroll,
                 idleSleepEnabled: settings.idleSleepEnabled,
-                avoidTypingInput: settings.avoidTypingInput
+                avoidTypingInput: settings.avoidTypingInput,
+                cornerPlayEnabled: settings.cornerPlayEnabled
             ),
             followMode: settings.followMode,
             pixelsPerUnit: ppu,
-            cornerAnchor: initialCorner
+            cornerAnchor: initialCorner,
+            cornerEnvironment: dockMonitor.latestEnvironment
         )
         super.init()
     }
@@ -83,6 +86,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         frameTimer?.invalidate()
         inputMonitor.stop()
         focusedInputMonitor.stop()
+        dockMonitor.stop()
         volumeMonitor.stop()
         soundEngine.stopAll()
         overlayWindow.hide()
@@ -117,6 +121,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.settings.isEnabled = true
                 }
                 self.stateMachine.triggerManualClip(clip)
+            },
+            onTriggerCornerActivity: { [weak self] kind in
+                guard let self else { return }
+                if !self.settings.isEnabled {
+                    self.settings.isEnabled = true
+                }
+                if self.settings.followMode != .cornerRest {
+                    self.settings.followMode = .cornerRest
+                }
+                self.dockMonitor.refreshNow()
+                self.stateMachine.updateCornerEnvironment(self.dockMonitor.latestEnvironment)
+                self.stateMachine.triggerCornerActivity(kind)
             },
             onOpenInspector: { [weak self] in
                 self?.popover.performClose(nil)
@@ -169,7 +185,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshCornerAnchor() {
         let ppu = CatOverlayWindow.basePixelsPerUnit * settings.sizeScale
-        cachedCornerAnchor = Self.computeCornerAnchor(pixelsPerUnit: ppu)
+        let visibleFrame = dockMonitor.latestEnvironment.screenVisibleFrame
+        if visibleFrame.width >= 100, visibleFrame.height >= 100 {
+            cachedCornerAnchor = CatStateMachine.cornerAnchor(in: visibleFrame, pixelsPerUnit: ppu)
+        } else {
+            cachedCornerAnchor = Self.computeCornerAnchor(pixelsPerUnit: ppu)
+        }
     }
 
     private func syncSettingsToSubsystems() {
@@ -182,8 +203,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             reactToShake: settings.reactToShake,
             reactToScroll: settings.reactToScroll,
             idleSleepEnabled: settings.idleSleepEnabled,
-            avoidTypingInput: settings.avoidTypingInput
+            avoidTypingInput: settings.avoidTypingInput,
+            cornerPlayEnabled: settings.cornerPlayEnabled
         )
+        let shouldMonitorDock = settings.isEnabled && settings.followMode == .cornerRest
+        dockMonitor.setActive(shouldMonitorDock)
+        if shouldMonitorDock {
+            stateMachine.updateCornerEnvironment(dockMonitor.latestEnvironment)
+        }
         if !settings.isEnabled || !settings.avoidTypingInput {
             focusedInputMonitor.resetSession()
             stateMachine.clearTypingAvoidance()
@@ -271,6 +298,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         focusedInputMonitor.start()
 
+        dockMonitor.onEnvironmentUpdate = { [weak self] env in
+            guard let self else { return }
+            self.stateMachine.updateCornerEnvironment(env)
+            self.refreshCornerAnchor()
+        }
+        dockMonitor.setActive(settings.isEnabled && settings.followMode == .cornerRest)
+
         volumeMonitor.onVolumeChange = { [weak self] volume, muted in
             guard let self, self.settings.isEnabled else { return }
             self.stateMachine.handleVolumeChange(volume: volume, muted: muted)
@@ -303,7 +337,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             trustPollFrameCounter += 1
             if trustPollFrameCounter >= 120 {
                 trustPollFrameCounter = 0
-                _ = inputMonitor.refreshAccessibilityTrustIfNeeded()
+                if inputMonitor.refreshAccessibilityTrustIfNeeded() && settings.followMode == .cornerRest {
+                    dockMonitor.refreshNow()
+                }
             }
         } else if trustPollFrameCounter != 0 {
             trustPollFrameCounter = 0

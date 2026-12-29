@@ -265,11 +265,11 @@ private struct MechanismInspectorRootView: View {
                     }
             )
 
-            // 17 Clip Selector Pills
+            // 18 Clip Selector Pills
             VStack(spacing: 9) {
-                clipRow([.idle, .walk, .run, .sit, .loading, .lieDown, .sleep])
-                clipRow([.wakeUp, .leftPaw, .rightPaw, .bothPaws, .drag])
-                clipRow([.spinAndFall, .purrAndTurn, .stretch, .meow, .roll])
+                clipRow([.idle, .walk, .run, .jump, .sit, .loading])
+                clipRow([.lieDown, .sleep, .wakeUp, .leftPaw, .rightPaw, .bothPaws])
+                clipRow([.drag, .spinAndFall, .purrAndTurn, .stretch, .meow, .roll])
             }
             .padding(.horizontal, 20)
 

@@ -8,19 +8,22 @@ public struct CatBehaviorConfig: Equatable, Sendable {
     public var reactToScroll: Bool
     public var idleSleepEnabled: Bool
     public var avoidTypingInput: Bool
+    public var cornerPlayEnabled: Bool
 
     public init(
         reactToVolume: Bool = true,
         reactToShake: Bool = true,
         reactToScroll: Bool = true,
         idleSleepEnabled: Bool = true,
-        avoidTypingInput: Bool = true
+        avoidTypingInput: Bool = true,
+        cornerPlayEnabled: Bool = true
     ) {
         self.reactToVolume = reactToVolume
         self.reactToShake = reactToShake
         self.reactToScroll = reactToScroll
         self.idleSleepEnabled = idleSleepEnabled
         self.avoidTypingInput = avoidTypingInput
+        self.cornerPlayEnabled = cornerPlayEnabled
     }
 }
 
@@ -37,6 +40,8 @@ public struct CatFrameSnapshot: Sendable {
     public let didActivateFollowFromCorner: Bool
     /// True while the cat is actively holding a safe refuge outside a focused typing input box.
     public let isAvoidingTypingInput: Bool
+    /// Current autonomous corner activity while in `.cornerRest` mode.
+    public let cornerActivity: CornerActivityKind
 
     public init(
         position: CGPoint,
@@ -46,7 +51,8 @@ public struct CatFrameSnapshot: Sendable {
         pose: CatPose,
         soundCues: [CatSoundCue],
         didActivateFollowFromCorner: Bool = false,
-        isAvoidingTypingInput: Bool = false
+        isAvoidingTypingInput: Bool = false,
+        cornerActivity: CornerActivityKind = .resting
     ) {
         self.position = position
         self.yaw = yaw
@@ -56,6 +62,7 @@ public struct CatFrameSnapshot: Sendable {
         self.soundCues = soundCues
         self.didActivateFollowFromCorner = didActivateFollowFromCorner
         self.isAvoidingTypingInput = isAvoidingTypingInput
+        self.cornerActivity = cornerActivity
     }
 }
 
@@ -97,6 +104,44 @@ public final class CatStateMachine: @unchecked Sendable {
         case rolling
         case settling
         case uncurling
+    }
+
+    private struct JumpMotion {
+        let startPos: CGPoint
+        let endPos: CGPoint
+        let duration: Double
+        let peakHeight: Double
+        let mirrorLead: Bool
+        let startProgress: Double
+        let endProgress: Double
+        var elapsed: Double = 0.0
+    }
+
+    private enum DockPerchAction {
+        case quickBounce(facingYaw: Double)
+        case lookAround(facingYaw: Double)
+        case sitProudly(facingYaw: Double)
+        case pawSwat(clip: CatClip, fired: Bool, facingYaw: Double)
+    }
+
+    private enum DockHopStage {
+        case approachingLaunch(launchPos: CGPoint, iconIndex: Int)
+        case aiming(destPos: CGPoint, targetIconIndex: Int?, isReturn: Bool, elapsed: Double, quickChain: Bool)
+        case hopping(JumpMotion, targetIconIndex: Int, quickChainNext: Bool)
+        case perchedOnIcon(iconIndex: Int, elapsed: Double, dwellDuration: Double, action: DockPerchAction, quickStreak: Int)
+        case returningJump(JumpMotion)
+    }
+
+    private enum CornerPlayState {
+        case resting
+        case dockHopping(sequence: [Int], sequencePos: Int, stage: DockHopStage)
+
+        var kind: CornerActivityKind {
+            switch self {
+            case .resting: return .resting
+            case .dockHopping: return .dockHopping
+            }
+        }
     }
 
     private struct FootStep {
@@ -148,6 +193,10 @@ public final class CatStateMachine: @unchecked Sendable {
     public private(set) var targetPosition: CGPoint
     /// Desired resting body-center anchor when `followMode == .cornerRest`.
     public private(set) var cornerAnchor: CGPoint
+    /// Live screen & Dock geometry used for autonomous Dock hopping in `.cornerRest`.
+    public private(set) var cornerEnvironment: CornerEnvironment? = nil
+    /// Current active corner-rest play episode.
+    public var cornerActivity: CornerActivityKind { cornerPlayState.kind }
 
     public private(set) var yaw: Double = CatStateMachine.canonicalRestYaw
     public private(set) var targetYaw: Double = CatStateMachine.canonicalRestYaw
@@ -193,6 +242,22 @@ public final class CatStateMachine: @unchecked Sendable {
     private var cornerWaveUsesVerticalAxis: Bool = false
     private var pendingCornerRecallActivation: Bool = false
     private var pendingCornerRecallPounce: Bool = false
+
+    // Dock hopping play in `.cornerRest`
+    private var cornerPRNG: CornerPRNG
+    private var cornerScheduler = CornerActivityScheduler()
+    private var cornerPlayState: CornerPlayState = .resting
+    private var cornerNextActivityDelay: Double = 3.8
+    private var cornerWantsNap: Bool = false
+    private var isManualCornerActivity: Bool = false
+    private var activeJumpPeakHeight: Double = 46.0
+    private var activeJumpMirrored: Bool = false
+    private var lastJumpMirrored: Bool = false
+    private var cornerDockGazeTarget: CGPoint? = nil
+    private var isCornerActivityActive: Bool {
+        if case .resting = cornerPlayState { return false }
+        return true
+    }
 
     // Typing input-box avoidance state
     private var typingAvoidanceZone: TypingAvoidanceZone? = nil
@@ -267,7 +332,9 @@ public final class CatStateMachine: @unchecked Sendable {
         config: CatBehaviorConfig = CatBehaviorConfig(),
         followMode: CursorFollowMode = .onPointer,
         pixelsPerUnit: Double = 34.0,
-        cornerAnchor: CGPoint? = nil
+        cornerAnchor: CGPoint? = nil,
+        cornerEnvironment: CornerEnvironment? = nil,
+        cornerSeed: UInt64? = nil
     ) {
         self.pointerPosition = initialPosition
         self.previousPointerPosition = initialPosition
@@ -276,6 +343,9 @@ public final class CatStateMachine: @unchecked Sendable {
         self.followMode = followMode
         self.pixelsPerUnit = pixelsPerUnit
         self.config = config
+        self.cornerEnvironment = cornerEnvironment
+        let seedVal = cornerSeed ?? UInt64(bitPattern: Int64(Date().timeIntervalSinceReferenceDate * 1_000_000.0))
+        self.cornerPRNG = CornerPRNG(seed: seedVal)
         let resolvedCorner = cornerAnchor ?? initialPosition
         self.cornerAnchor = resolvedCorner
         if followMode == .cornerRest {
@@ -317,6 +387,44 @@ public final class CatStateMachine: @unchecked Sendable {
         if previousMode != followMode {
             handleFollowModeTransition(from: previousMode, to: followMode)
         }
+    }
+
+    /// Updates the desktop & Dock layout used for autonomous Dock hopping in `.cornerRest`.
+    public func updateCornerEnvironment(_ environment: CornerEnvironment?) {
+        self.cornerEnvironment = environment
+    }
+
+    /// Manually launches a specific corner-rest activity (e.g. from the Menu Bar quick-play buttons).
+    /// Returns `true` if the requested activity started; falls back to an in-place playful jump
+    /// when `.dockHopping` is requested without a visible Dock.
+    @discardableResult
+    public func triggerCornerActivity(_ kind: CornerActivityKind) -> Bool {
+        guard isCornerRestMode else { return false }
+        clearTypingAvoidance()
+        isFascinatedTracking = false
+        isPouncing = false
+        isAutonomousCornerWake = false
+        cornerRecallTrackTime = 0
+        pendingCornerRecallActivation = false
+        pendingCornerRecallPounce = false
+        isDrowsySitting = false
+        drowsySitFactor = 0
+        cornerWantsNap = false
+        activeOneShot = nil
+        stopRollImmediately()
+
+        if kind == .resting {
+            cancelCornerActivity()
+            return true
+        }
+
+        let started = startCornerActivity(kind, isManual: true)
+        if !started && kind == .dockHopping {
+            // Dock is hidden/unavailable: offer a cute in-place hop as immediate feedback
+            activeJumpPeakHeight = 44.0
+            triggerOneShot(.jump, interruptible: true, blendDuration: 0.06)
+        }
+        return started
     }
 
     /// Convenience alias keeping compatibility with simpler callers/tests.
@@ -446,6 +554,7 @@ public final class CatStateMachine: @unchecked Sendable {
         isAvoidingTypingInput = true
 
         if enteringAvoidance || anchorChanged {
+            cancelCornerActivity()
             isFascinatedTracking = false
             isPouncing = false
             pendingClick = nil
@@ -574,6 +683,9 @@ public final class CatStateMachine: @unchecked Sendable {
 
     public func handleVolumeChange(volume: Float, muted: Bool) {
         guard config.reactToVolume else { return }
+        if isCornerRestMode && isCornerActivityActive {
+            cancelCornerActivity()
+        }
         idleDuration = 0
         cornerPhaseElapsed = 0
         isAutonomousCornerWake = false
@@ -602,6 +714,7 @@ public final class CatStateMachine: @unchecked Sendable {
     public func triggerManualClip(_ clip: CatClip) {
         let wasSitting = (currentClip == .sit)
         let priorDrowsyFactor = wasSitting ? drowsySitFactor : 0.0
+        cancelCornerActivity()
         idleDuration = 0
         cornerPhaseElapsed = 0
         isAutonomousCornerWake = false
@@ -637,6 +750,10 @@ public final class CatStateMachine: @unchecked Sendable {
         case .stretch:
             triggerOneShot(.stretch, interruptible: true)
             pendingCues.append(.wakeStretch)
+        case .jump:
+            activeJumpPeakHeight = 46.0
+            activeJumpMirrored = false
+            triggerOneShot(.jump, interruptible: true, blendDuration: 0.06)
         case .roll:
             rollStage = .rolling
             rollCurl = 0.0
@@ -688,7 +805,14 @@ public final class CatStateMachine: @unchecked Sendable {
         if isCornerRestMode {
             // If host did not switch followMode after a previous recall pulse, clear stale pounce state cleanly.
             pendingCornerRecallPounce = false
+            // If user turns off autonomous Dock play mid-activity, gently conclude autonomous roaming.
+            if !config.cornerPlayEnabled && isCornerActivityActive && !isManualCornerActivity {
+                cancelCornerActivity()
+            }
+        } else if isCornerActivityActive {
+            cancelCornerActivity()
         }
+        cornerDockGazeTarget = nil
 
         // Exit typing avoidance immediately if toggle was disabled or user moved the mouse intentionally (>= 18pt).
         if isAvoidingTypingInput {
@@ -963,6 +1087,10 @@ public final class CatStateMachine: @unchecked Sendable {
                 fascinatedHeadYaw += (desiredHeadYaw - fascinatedHeadYaw) * (1.0 - exp(-24.0 * dt))
                 let desiredRoll = min(0.14, max(-0.14, -desiredHeadYaw * 0.14))
                 fascinatedHeadRoll += (desiredRoll - fascinatedHeadRoll) * (1.0 - exp(-18.0 * dt))
+            } else if isCornerActivityActive && activeOneShot == nil && !isRollingNow {
+                fascinatedHeadYaw *= exp(-14.0 * dt)
+                fascinatedHeadRoll *= exp(-14.0 * dt)
+                advanceCornerActivity(dt: dt, scaleFactor: scaleFactor)
             } else if perchState == .walkingToPerch && !isRollingNow && activeOneShot == nil {
                 fascinatedHeadYaw *= exp(-14.0 * dt)
                 fascinatedHeadRoll *= exp(-14.0 * dt)
@@ -1277,7 +1405,7 @@ public final class CatStateMachine: @unchecked Sendable {
         if isAvoidingTypingInput {
             isChasing = perchState != .settled && perchState != .walkingToPerch && activeOneShot == nil && !isRollingNow && bodyDistAfterStep > 4.2
         } else if isCornerRestMode {
-            isChasing = !isFascinatedTracking && perchState != .settled && perchState != .walkingToPerch && activeOneShot == nil && !isRollingNow && bodyDistAfterStep > 4.2
+            isChasing = !isCornerActivityActive && !isFascinatedTracking && perchState != .settled && perchState != .walkingToPerch && activeOneShot == nil && !isRollingNow && bodyDistAfterStep > 4.2
         } else {
             isChasing = !suppressedBySleepDeadzone && !suppressedBySitDeadzone && !isFascinatedTracking && perchState != .walkingToPerch && (
                 isPointerActivelyMoving || bodyDistAfterStep > 4.2 || isPouncing
@@ -1306,7 +1434,7 @@ public final class CatStateMachine: @unchecked Sendable {
 
         // Motion-to-Still Perch state machine (`dwell` -> `walkingToPerch` -> `settled`)
         // Mirrors `controller.js`: wait `faceAfter` (~0.42s), then step smoothly around to upper-right!
-        if !isChasing && !isDragging && !isRollingNow && !isFascinatedTracking && pendingClick == nil && activeOneShot == nil && !isRestingAsleep {
+        if !isChasing && !isCornerActivityActive && !isDragging && !isRollingNow && !isFascinatedTracking && pendingClick == nil && activeOneShot == nil && !isRestingAsleep {
             switch perchState {
             case .none:
                 let perchPos: CGPoint
@@ -1376,7 +1504,11 @@ public final class CatStateMachine: @unchecked Sendable {
             playbackRate = 1.0
         }
 
-        clipTime += dt * playbackRate
+        // During Dock ballistic jumps, `stepJumpMotion` drives `clipTime` directly to stay frame-locked to the arc.
+        let isJumpPhaseLocked = isCornerRestMode && isCornerActivityActive && currentClip == .jump && activeOneShot == nil
+        if !isJumpPhaseLocked {
+            clipTime += dt * playbackRate
+        }
 
         // Priority arbitration: Drag > PendingClick > One-Shot > Scroll Roll > Fascinated Watch > Perch Walk > Busy > Locomotion/Idle
         // Note: during `.walkingToPerch`, we report `.walk` (matching `controller.js` `Z ? "walk" : lA`)
@@ -1398,6 +1530,8 @@ public final class CatStateMachine: @unchecked Sendable {
                         perchState = .settled
                         idleDuration = 0.0
                         cornerPhaseElapsed = 0.0
+                        cornerWantsNap = false
+                        cornerNextActivityDelay = cornerPRNG.nextDouble(in: 3.6...5.4)
                         if isAutonomousCornerWake {
                             cornerCycleIndex += 1
                             isAutonomousCornerWake = false
@@ -1417,6 +1551,8 @@ public final class CatStateMachine: @unchecked Sendable {
             if currentClip != .idle { switchClip(to: .idle, blendDuration: 0.07) }
         } else if pendingCornerRecallActivation {
             if currentClip != .run { switchClip(to: .run, blendDuration: 0.05) }
+        } else if isCornerRestMode && isCornerActivityActive && !isAvoidingTypingInput {
+            // Active corner activity owns `currentClip` and `clipTime`
         } else if perchState == .walkingToPerch {
             if currentClip != .walk { switchClip(to: .walk, blendDuration: 0.14) }
         } else if isSystemBusy && !isChasing {
@@ -1436,6 +1572,13 @@ public final class CatStateMachine: @unchecked Sendable {
                 angle: rollAngle,
                 curl: rollCurl,
                 landingBounce: rollLandingBounce
+            )
+        } else if currentClip == .jump {
+            progress = min(max(clipTime / max(0.01, CatClip.jump.duration), 0.0), 1.0)
+            rawPose = CatAnimations.evaluateJump(
+                progress: progress,
+                peakHeight: activeJumpPeakHeight,
+                mirrorLead: activeJumpMirrored
             )
         } else if perchState == .walkingToPerch && currentClip == .walk {
             // Exact `controller.js` `Z` behavior: calm upright idle body + procedural paw-by-paw stepping (`X()`)!
@@ -1522,7 +1665,8 @@ public final class CatStateMachine: @unchecked Sendable {
             pose: finalPose,
             soundCues: emitted,
             didActivateFollowFromCorner: activatedFollowFromCorner,
-            isAvoidingTypingInput: isAvoidingTypingInput
+            isAvoidingTypingInput: isAvoidingTypingInput,
+            cornerActivity: cornerActivity
         )
     }
 
@@ -1773,12 +1917,64 @@ public final class CatStateMachine: @unchecked Sendable {
     }
 
     /// Gentle, silent autonomous routine while chilling by itself in the bottom-right corner.
+    /// When `config.cornerPlayEnabled` and `cornerEnvironment` are available, alternates
+    /// playful Dock icon hopping sessions with cozy corner rest/nap cycles.
     private func selectCornerRestClip() {
         let awakeDurations = [11.0, 14.0, 12.5]
         let napDurations = [20.0, 26.0, 23.0]
         let slot = cornerCycleIndex % awakeDurations.count
         let sitEnd = awakeDurations[slot]
         let napDuration = napDurations[slot]
+
+        // Autonomous Dock hopping loop when environment is provided and corner play is enabled
+        if config.cornerPlayEnabled, let env = cornerEnvironment, !cornerWantsNap {
+            if currentClip == .sleep {
+                isDrowsySitting = false
+                drowsySitFactor = 0.0
+                if cornerPhaseElapsed >= napDuration {
+                    isAutonomousCornerWake = true
+                    cornerPhaseElapsed = 0.0
+                    triggerOneShot(.wakeUp, interruptible: true, blendDuration: 0.14)
+                }
+                return
+            }
+
+            if cornerPhaseElapsed >= cornerNextActivityDelay {
+                let nextKind = cornerScheduler.nextActivity(
+                    environment: env,
+                    pointerPosition: pointerPosition,
+                    idleSleepEnabled: config.idleSleepEnabled
+                )
+                if nextKind == .resting {
+                    if config.idleSleepEnabled {
+                        cornerWantsNap = true
+                        idleDuration = max(idleDuration, max(2.4, sitEnd - 3.0))
+                    } else {
+                        cornerPhaseElapsed = 0.0
+                        cornerNextActivityDelay = cornerPRNG.nextDouble(in: 5.0...7.5)
+                    }
+                } else if startCornerActivity(nextKind, isManual: false) {
+                    return
+                } else {
+                    cornerPhaseElapsed = 0.0
+                    cornerNextActivityDelay = cornerPRNG.nextDouble(in: 2.5...4.0)
+                }
+            }
+
+            if !cornerWantsNap {
+                isDrowsySitting = false
+                drowsySitFactor = 0.0
+                if idleDuration >= 2.0 {
+                    if currentClip != .sit {
+                        sitAnchorPointer = pointerPosition
+                        switchClip(to: .sit, blendDuration: 0.34)
+                    }
+                } else if currentClip != .idle {
+                    switchClip(to: .idle)
+                }
+                return
+            }
+        }
 
         if config.idleSleepEnabled {
             if currentClip == .sleep {
@@ -1845,8 +2041,635 @@ public final class CatStateMachine: @unchecked Sendable {
         }
     }
 
+    // MARK: - Dock Icon Hopping Play
+
+    @discardableResult
+    private func startCornerActivity(_ kind: CornerActivityKind, isManual: Bool) -> Bool {
+        guard isCornerRestMode else { return false }
+
+        switch kind {
+        case .resting:
+            cancelCornerActivity()
+            return true
+
+        case .dockHopping:
+            guard let env = cornerEnvironment, env.isDockVisible, !env.dockIcons.isEmpty else {
+                return false
+            }
+            if !isManual && CornerPlayGeometry.isPointerOverDock(pointerPosition, dockRect: env.dockRect) {
+                return false
+            }
+            // Pick one of the nearest Dock icons to the cat as the entry icon
+            let sortedByDist = env.dockIcons.enumerated().sorted { a, b in
+                let da = hypot(Double(a.element.frame.midX - position.x), Double(a.element.frame.midY - position.y))
+                let db = hypot(Double(b.element.frame.midX - position.x), Double(b.element.frame.midY - position.y))
+                return da < db
+            }
+            let nearPoolCount = min(3, sortedByDist.count)
+            let entryIndex = sortedByDist[cornerPRNG.nextInt(in: 0...(nearPoolCount - 1))].offset
+            let hopCount = env.dockIcons.count >= 2 ? cornerPRNG.nextInt(in: 4...6) : 1
+            let sequence = CornerPlayGeometry.buildDockHopSequence(
+                iconCount: env.dockIcons.count,
+                startIndex: entryIndex,
+                hopCount: hopCount,
+                rng: &cornerPRNG
+            )
+            guard let firstIconIdx = sequence.first else { return false }
+            let firstIcon = env.dockIcons[firstIconIdx]
+            let launchPos = CornerPlayGeometry.dockLaunchPosition(
+                toward: firstIcon,
+                orientation: env.dockOrientation,
+                visibleFrame: env.screenVisibleFrame,
+                from: position,
+                pixelsPerUnit: pixelsPerUnit
+            )
+            let launchDist = hypot(Double(launchPos.x - position.x), Double(launchPos.y - position.y))
+            let initialStage: DockHopStage
+            if launchDist <= 28.0 {
+                let dest = CornerPlayGeometry.dockIconPerchCenter(
+                    for: firstIcon,
+                    orientation: env.dockOrientation,
+                    screenFrame: env.screenFrame,
+                    pixelsPerUnit: pixelsPerUnit
+                )
+                initialStage = makeAimOrHopStage(
+                    destPos: dest,
+                    targetIconIndex: firstIconIdx,
+                    isReturn: false,
+                    quickEntry: false,
+                    quickChainNext: false
+                )
+            } else {
+                initialStage = .approachingLaunch(launchPos: launchPos, iconIndex: firstIconIdx)
+                switchClip(to: launchDist >= 120.0 ? .run : .walk, blendDuration: 0.08)
+            }
+            cornerPlayState = .dockHopping(sequence: sequence, sequencePos: 0, stage: initialStage)
+            cornerScheduler.recordPlayed(.dockHopping)
+            isManualCornerActivity = isManual
+            perchState = .none
+            idleDuration = 0.0
+            cornerPhaseElapsed = 0.0
+            isDrowsySitting = false
+            drowsySitFactor = 0.0
+            return true
+        }
+    }
+
+    private func cancelCornerActivity() {
+        let wasActive = isCornerActivityActive
+        cornerPlayState = .resting
+        isManualCornerActivity = false
+        cornerDockGazeTarget = nil
+        if wasActive {
+            perchState = .none
+            idleDuration = 0.0
+            cornerPhaseElapsed = 0.0
+            cornerNextActivityDelay = cornerPRNG.nextDouble(in: 4.5...7.0)
+        }
+    }
+
+    private func finishCornerActivity() {
+        cornerPlayState = .resting
+        isManualCornerActivity = false
+        cornerDockGazeTarget = nil
+        perchState = .none
+        idleDuration = 0.0
+        cornerPhaseElapsed = 0.0
+        cornerNextActivityDelay = cornerPRNG.nextDouble(in: 4.8...7.6)
+        let distHome = hypot(Double(cornerAnchor.x - position.x), Double(cornerAnchor.y - position.y))
+        if distHome > 4.5 {
+            isRunningMode = distHome >= 165.0
+            switchClip(to: isRunningMode ? .run : .walk, blendDuration: 0.10)
+        } else {
+            switchClip(to: .idle, blendDuration: 0.12)
+        }
+    }
+
+    private func makeJumpMotion(
+        from start: CGPoint,
+        to end: CGPoint,
+        quickEntry: Bool = false,
+        quickExit: Bool = false
+    ) -> JumpMotion {
+        let dist = hypot(Double(end.x - start.x), Double(end.y - start.y))
+        // Keep peak height proportional to hop distance so adjacent icon hops feel crisp & lively
+        let peak = min(60.0, max(28.0, 22.0 + dist * 0.16))
+        let baseDur = min(0.80, max(0.56, 0.50 + dist * 0.00125))
+        let startP = quickEntry ? 0.08 : 0.0
+        let endP = quickExit ? 0.85 : 1.0
+        let scaledDur = baseDur * (endP - startP)
+        lastJumpMirrored.toggle()
+        return JumpMotion(
+            startPos: start,
+            endPos: end,
+            duration: max(0.38, scaledDur),
+            peakHeight: peak,
+            mirrorLead: lastJumpMirrored,
+            startProgress: startP,
+            endProgress: endP,
+            elapsed: 0.0
+        )
+    }
+
+    /// Either launches immediately into `.hopping`/`.returningJump` when already facing `destPos`,
+    /// or inserts a brief natural `.aiming` pivot so the cat never twists sideways mid-jump.
+    private func makeAimOrHopStage(
+        destPos: CGPoint,
+        targetIconIndex: Int?,
+        isReturn: Bool,
+        quickEntry: Bool,
+        quickChainNext: Bool
+    ) -> DockHopStage {
+        let dx = Double(destPos.x - position.x)
+        let dy = Double(destPos.y - position.y)
+        let desiredYaw = hypot(dx, dy) > 4.0 ? atan2(dx, -dy) : yaw
+        let yawErr = abs(Self.shortestAngleDelta(from: yaw, to: desiredYaw))
+
+        if yawErr <= 0.22 {
+            targetYaw = desiredYaw
+            let jump = makeJumpMotion(
+                from: position,
+                to: destPos,
+                quickEntry: quickEntry,
+                quickExit: quickChainNext
+            )
+            activeJumpPeakHeight = jump.peakHeight
+            activeJumpMirrored = jump.mirrorLead
+            switchClip(
+                to: .jump,
+                blendDuration: quickEntry ? 0.035 : 0.06,
+                initialClipTime: jump.startProgress * CatClip.jump.duration
+            )
+            if isReturn {
+                return .returningJump(jump)
+            }
+            return .hopping(jump, targetIconIndex: targetIconIndex ?? 0, quickChainNext: quickChainNext)
+        } else {
+            targetYaw = desiredYaw
+            cornerDockGazeTarget = destPos
+            if currentClip != .idle {
+                switchClip(to: .idle, blendDuration: 0.08)
+            }
+            return .aiming(
+                destPos: destPos,
+                targetIconIndex: targetIconIndex,
+                isReturn: isReturn,
+                elapsed: 0.0,
+                quickChain: quickChainNext
+            )
+        }
+    }
+
+    /// Advances a ballistic quadruped jump:
+    /// - Planted crouch coil with subtle back-shift (`u <= takeoffT`)
+    /// - Constant-velocity ballistic flight (`takeoffT < u < landT`) matching the gravity parabola in `evaluateJump`
+    /// - Smooth constant-deceleration landing cushion slide (`landT <= u <= 0.88`)
+    private func stepJumpMotion(_ jump: inout JumpMotion, dt: Double) -> Bool {
+        jump.elapsed += dt
+        let rawFrac = min(1.0, jump.elapsed / max(0.25, jump.duration))
+        let u = jump.startProgress + (jump.endProgress - jump.startProgress) * rawFrac
+
+        activeJumpPeakHeight = jump.peakHeight
+        activeJumpMirrored = jump.mirrorLead
+        if currentClip != .jump {
+            switchClip(to: .jump, blendDuration: 0.05, initialClipTime: u * CatClip.jump.duration)
+        }
+        clipTime = u * CatClip.jump.duration
+
+        let dx = Double(jump.endPos.x - jump.startPos.x)
+        let dy = Double(jump.endPos.y - jump.startPos.y)
+        let totalDist = hypot(dx, dy)
+        if totalDist > 4.0 {
+            targetYaw = atan2(dx, -dy)
+        }
+
+        let takeoffT = CatAnimations.jumpTakeoffProgress
+        let landT = CatAnimations.jumpLandProgress
+        let settleT = 0.88
+
+        if u < takeoffT {
+            cornerDockGazeTarget = jump.endPos
+        } else {
+            cornerDockGazeTarget = nil
+        }
+
+        let horizProg: Double
+        if u <= takeoffT {
+            // Subtle backward anticipation weight shift without leaving the takeoff icon
+            let cU = u / max(0.01, takeoffT)
+            let backShift = totalDist > 12.0 ? -min(3.0, totalDist * 0.025) / totalDist * sin(cU * .pi) : 0.0
+            horizProg = backShift
+        } else if u < landT {
+            // Constant horizontal ballistic velocity across flight (covering 94% of span before touchdown)
+            let airU = (u - takeoffT) / (landT - takeoffT)
+            horizProg = 0.94 * airU
+        } else if u < settleT {
+            // Soft friction deceleration cushion on paws absorbing landing momentum (final 6%)
+            let slideU = (u - landT) / (settleT - landT)
+            let decel = 1.0 - (1.0 - slideU) * (1.0 - slideU)
+            horizProg = 0.94 + 0.06 * decel
+        } else {
+            horizProg = 1.0
+        }
+
+        position = CGPoint(
+            x: jump.startPos.x + CGFloat(dx * horizProg),
+            y: jump.startPos.y + CGFloat(dy * horizProg)
+        )
+        targetPosition = jump.endPos
+        currentChaseSpeed = 0.0
+        return rawFrac >= 1.0
+    }
+
+    /// Walks or runs smoothly toward `destination` during a Dock play approach, returning remaining distance.
+    private func moveTowardCornerTarget(
+        _ destination: CGPoint,
+        preferRun: Bool,
+        speedMultiplier: Double,
+        dt: Double,
+        scaleFactor: Double
+    ) -> Double {
+        targetPosition = destination
+        let dx = Double(destination.x - position.x)
+        let dy = Double(destination.y - position.y)
+        let dist = hypot(dx, dy)
+        guard dist > 1.5 else {
+            position = destination
+            currentChaseSpeed = 0.0
+            return 0.0
+        }
+
+        targetYaw = atan2(dx, -dy)
+        isRunningMode = preferRun
+        let desiredClip: CatClip = preferRun ? .run : .walk
+        if currentClip != desiredClip {
+            switchClip(to: desiredClip, blendDuration: 0.08)
+        }
+
+        let baseMax = preferRun
+            ? max(420.0, min(680.0, 340.0 + dist * 1.9))
+            : max(195.0, min(310.0, 140.0 + dist * 3.4))
+        let maxSpeed = baseMax * speedMultiplier * scaleFactor
+        let desiredSpeed = min(maxSpeed, dist * (preferRun ? 9.5 : 8.5))
+        let accelRate = desiredSpeed > currentChaseSpeed ? 16.0 : 20.0
+        currentChaseSpeed += (desiredSpeed - currentChaseSpeed) * (1.0 - exp(-accelRate * dt))
+        let step = min(dist, currentChaseSpeed * dt)
+        position = CGPoint(
+            x: position.x + CGFloat((dx / dist) * step),
+            y: position.y + CGFloat((dy / dist) * step)
+        )
+        return max(0.0, dist - step)
+    }
+
+    private func advanceCornerActivity(dt: Double, scaleFactor: Double) {
+        switch cornerPlayState {
+        case .resting:
+            return
+
+        case .dockHopping(let sequence, let sequencePos, let stage):
+            guard let env = cornerEnvironment, env.isDockVisible, !env.dockIcons.isEmpty else {
+                finishCornerActivity()
+                return
+            }
+
+            // Politely hop off the Dock whenever the user's cursor moves into the Dock zone
+            if CornerPlayGeometry.isPointerOverDock(pointerPosition, dockRect: env.dockRect) {
+                switch stage {
+                case .returningJump:
+                    break
+                case .aiming(_, _, let isReturn, _, _) where isReturn:
+                    break
+                case .approachingLaunch:
+                    finishCornerActivity()
+                    return
+                case .aiming, .hopping, .perchedOnIcon:
+                    let exitSpot = computeDockExitLanding(in: env)
+                    let exitStage = makeAimOrHopStage(
+                        destPos: exitSpot,
+                        targetIconIndex: nil,
+                        isReturn: true,
+                        quickEntry: false,
+                        quickChainNext: false
+                    )
+                    cornerPlayState = .dockHopping(sequence: sequence, sequencePos: sequencePos, stage: exitStage)
+                    return
+                }
+            }
+
+            switch stage {
+            case .approachingLaunch(let launchPos, let iconIndex):
+                let dist = hypot(Double(launchPos.x - position.x), Double(launchPos.y - position.y))
+                let remaining = moveTowardCornerTarget(
+                    launchPos,
+                    preferRun: dist > 135.0,
+                    speedMultiplier: 1.0,
+                    dt: dt,
+                    scaleFactor: scaleFactor
+                )
+                if remaining <= 7.0 {
+                    let safeIdx = min(max(0, iconIndex), env.dockIcons.count - 1)
+                    let icon = env.dockIcons[safeIdx]
+                    let dest = CornerPlayGeometry.dockIconPerchCenter(
+                        for: icon,
+                        orientation: env.dockOrientation,
+                        screenFrame: env.screenFrame,
+                        pixelsPerUnit: pixelsPerUnit
+                    )
+                    let nextStage = makeAimOrHopStage(
+                        destPos: dest,
+                        targetIconIndex: safeIdx,
+                        isReturn: false,
+                        quickEntry: false,
+                        quickChainNext: false
+                    )
+                    cornerPlayState = .dockHopping(sequence: sequence, sequencePos: sequencePos, stage: nextStage)
+                }
+
+            case .aiming(let destPos, let targetIconIndex, let isReturn, var elapsed, let quickChain):
+                elapsed += dt
+                currentChaseSpeed = 0.0
+                targetPosition = position
+                cornerDockGazeTarget = destPos
+
+                let liveDest: CGPoint
+                if !isReturn, let idx = targetIconIndex {
+                    let safeIdx = min(max(0, idx), env.dockIcons.count - 1)
+                    liveDest = CornerPlayGeometry.dockIconPerchCenter(
+                        for: env.dockIcons[safeIdx],
+                        orientation: env.dockOrientation,
+                        screenFrame: env.screenFrame,
+                        pixelsPerUnit: pixelsPerUnit
+                    )
+                } else {
+                    liveDest = destPos
+                }
+
+                let dx = Double(liveDest.x - position.x)
+                let dy = Double(liveDest.y - position.y)
+                if hypot(dx, dy) > 4.0 {
+                    targetYaw = atan2(dx, -dy)
+                }
+                if currentClip != .idle {
+                    switchClip(to: .idle, blendDuration: 0.08)
+                }
+
+                let yawErr = abs(Self.shortestAngleDelta(from: yaw, to: targetYaw))
+                let minAimTime = quickChain ? 0.05 : 0.10
+                if (yawErr < 0.15 && elapsed >= minAimTime) || elapsed >= 0.28 {
+                    let jump = makeJumpMotion(
+                        from: position,
+                        to: liveDest,
+                        quickEntry: false,
+                        quickExit: quickChain && !isReturn
+                    )
+                    activeJumpPeakHeight = jump.peakHeight
+                    activeJumpMirrored = jump.mirrorLead
+                    switchClip(
+                        to: .jump,
+                        blendDuration: 0.05,
+                        initialClipTime: jump.startProgress * CatClip.jump.duration
+                    )
+                    if isReturn {
+                        cornerPlayState = .dockHopping(sequence: sequence, sequencePos: sequencePos, stage: .returningJump(jump))
+                    } else {
+                        let safeIdx = min(max(0, targetIconIndex ?? 0), env.dockIcons.count - 1)
+                        cornerPlayState = .dockHopping(
+                            sequence: sequence,
+                            sequencePos: sequencePos,
+                            stage: .hopping(jump, targetIconIndex: safeIdx, quickChainNext: quickChain)
+                        )
+                    }
+                } else {
+                    cornerPlayState = .dockHopping(
+                        sequence: sequence,
+                        sequencePos: sequencePos,
+                        stage: .aiming(
+                            destPos: liveDest,
+                            targetIconIndex: targetIconIndex,
+                            isReturn: isReturn,
+                            elapsed: elapsed,
+                            quickChain: quickChain
+                        )
+                    )
+                }
+
+            case .hopping(var jump, let targetIconIndex, let quickChainNext):
+                if stepJumpMotion(&jump, dt: dt) {
+                    let hasNext = sequencePos + 1 < sequence.count
+                    if quickChainNext && hasNext {
+                        let nextIdx = min(max(0, sequence[sequencePos + 1]), env.dockIcons.count - 1)
+                        let nextDest = CornerPlayGeometry.dockIconPerchCenter(
+                            for: env.dockIcons[nextIdx],
+                            orientation: env.dockOrientation,
+                            screenFrame: env.screenFrame,
+                            pixelsPerUnit: pixelsPerUnit
+                        )
+                        let dx = Double(nextDest.x - position.x)
+                        let dy = Double(nextDest.y - position.y)
+                        let nextYaw = hypot(dx, dy) > 4.0 ? atan2(dx, -dy) : yaw
+                        cornerPlayState = .dockHopping(
+                            sequence: sequence,
+                            sequencePos: sequencePos,
+                            stage: .perchedOnIcon(
+                                iconIndex: targetIconIndex,
+                                elapsed: 0.0,
+                                dwellDuration: cornerPRNG.nextDouble(in: 0.05...0.11),
+                                action: .quickBounce(facingYaw: nextYaw),
+                                quickStreak: 1
+                            )
+                        )
+                    } else {
+                        let facingYaw: Double = cornerPRNG.nextDouble() < 0.5 ? -0.48 : 0.42
+                        let rollChoice = cornerPRNG.nextDouble()
+                        let action: DockPerchAction
+                        let dwell: Double
+                        if rollChoice < 0.40 {
+                            let pawClip: CatClip = cornerPRNG.nextDouble() < 0.5 ? .leftPaw : .rightPaw
+                            action = .pawSwat(clip: pawClip, fired: false, facingYaw: facingYaw)
+                            dwell = cornerPRNG.nextDouble(in: 0.72...1.05)
+                        } else if rollChoice < 0.70 {
+                            action = .sitProudly(facingYaw: facingYaw)
+                            dwell = cornerPRNG.nextDouble(in: 0.90...1.38)
+                        } else {
+                            action = .lookAround(facingYaw: facingYaw)
+                            dwell = cornerPRNG.nextDouble(in: 0.52...0.88)
+                        }
+                        cornerPlayState = .dockHopping(
+                            sequence: sequence,
+                            sequencePos: sequencePos,
+                            stage: .perchedOnIcon(
+                                iconIndex: targetIconIndex,
+                                elapsed: 0.0,
+                                dwellDuration: dwell,
+                                action: action,
+                                quickStreak: 0
+                            )
+                        )
+                        switchClip(to: .idle, blendDuration: 0.08)
+                    }
+                } else {
+                    cornerPlayState = .dockHopping(
+                        sequence: sequence,
+                        sequencePos: sequencePos,
+                        stage: .hopping(jump, targetIconIndex: targetIconIndex, quickChainNext: quickChainNext)
+                    )
+                }
+
+            case .perchedOnIcon(let iconIndex, var elapsed, let dwellDuration, var action, let quickStreak):
+                elapsed += dt
+                let safeIdx = min(max(0, iconIndex), env.dockIcons.count - 1)
+                let livePerch = CornerPlayGeometry.dockIconPerchCenter(
+                    for: env.dockIcons[safeIdx],
+                    orientation: env.dockOrientation,
+                    screenFrame: env.screenFrame,
+                    pixelsPerUnit: pixelsPerUnit
+                )
+                targetPosition = livePerch
+                let pDx = Double(livePerch.x - position.x)
+                let pDy = Double(livePerch.y - position.y)
+                if hypot(pDx, pDy) > 0.35 && hypot(pDx, pDy) <= 60.0 {
+                    let alpha = 1.0 - exp(-10.0 * dt)
+                    position = CGPoint(x: position.x + CGFloat(pDx * alpha), y: position.y + CGFloat(pDy * alpha))
+                }
+                currentChaseSpeed = 0.0
+
+                var swatStillRunning = false
+                var isQuickBounce = false
+                switch action {
+                case .quickBounce(let facingYaw):
+                    isQuickBounce = true
+                    targetYaw = facingYaw
+
+                case .lookAround(let facingYaw):
+                    targetYaw = facingYaw
+                    if currentClip != .idle { switchClip(to: .idle, blendDuration: 0.08) }
+
+                case .sitProudly(let facingYaw):
+                    targetYaw = facingYaw
+                    if elapsed >= 0.14 && currentClip != .sit {
+                        switchClip(to: .sit, blendDuration: 0.24)
+                    }
+
+                case .pawSwat(let pawClip, let fired, let facingYaw):
+                    targetYaw = facingYaw
+                    if !fired && elapsed >= 0.14 {
+                        action = .pawSwat(clip: pawClip, fired: true, facingYaw: facingYaw)
+                        switchClip(to: pawClip, blendDuration: 0.04)
+                        swatStillRunning = true
+                    } else if fired && currentClip == pawClip {
+                        if clipTime >= pawClip.duration {
+                            switchClip(to: .idle, blendDuration: 0.08)
+                        } else {
+                            swatStillRunning = true
+                        }
+                    }
+                }
+
+                if elapsed >= dwellDuration && !swatStillRunning {
+                    let nextPos = sequencePos + 1
+                    if nextPos < sequence.count {
+                        let nextIconIdx = min(max(0, sequence[nextPos]), env.dockIcons.count - 1)
+                        let nextDest = CornerPlayGeometry.dockIconPerchCenter(
+                            for: env.dockIcons[nextIconIdx],
+                            orientation: env.dockOrientation,
+                            screenFrame: env.screenFrame,
+                            pixelsPerUnit: pixelsPerUnit
+                        )
+                        // Chain smoothly into another quick bounce when continuing in the same direction
+                        let canChainFurther: Bool
+                        if nextPos + 1 < sequence.count && quickStreak < 2 {
+                            let step1 = nextIconIdx - safeIdx
+                            let step2 = sequence[nextPos + 1] - nextIconIdx
+                            let sameDir = (step1 * step2) > 0
+                            canChainFurther = sameDir && cornerPRNG.nextDouble() < 0.62
+                        } else {
+                            canChainFurther = false
+                        }
+                        let nextStage = makeAimOrHopStage(
+                            destPos: nextDest,
+                            targetIconIndex: nextIconIdx,
+                            isReturn: false,
+                            quickEntry: isQuickBounce,
+                            quickChainNext: canChainFurther
+                        )
+                        cornerPlayState = .dockHopping(sequence: sequence, sequencePos: nextPos, stage: nextStage)
+                    } else {
+                        let exitSpot = computeDockExitLanding(in: env)
+                        let exitStage = makeAimOrHopStage(
+                            destPos: exitSpot,
+                            targetIconIndex: nil,
+                            isReturn: true,
+                            quickEntry: false,
+                            quickChainNext: false
+                        )
+                        cornerPlayState = .dockHopping(sequence: sequence, sequencePos: sequencePos, stage: exitStage)
+                    }
+                } else {
+                    cornerPlayState = .dockHopping(
+                        sequence: sequence,
+                        sequencePos: sequencePos,
+                        stage: .perchedOnIcon(
+                            iconIndex: safeIdx,
+                            elapsed: elapsed,
+                            dwellDuration: dwellDuration,
+                            action: action,
+                            quickStreak: quickStreak
+                        )
+                    )
+                }
+
+            case .returningJump(var jump):
+                if stepJumpMotion(&jump, dt: dt) {
+                    finishCornerActivity()
+                } else {
+                    cornerPlayState = .dockHopping(
+                        sequence: sequence,
+                        sequencePos: sequencePos,
+                        stage: .returningJump(jump)
+                    )
+                }
+            }
+        }
+    }
+
+    private func computeDockExitLanding(in env: CornerEnvironment) -> CGPoint {
+        let safe = TypingAvoidanceGeometry.safeScreenBounds(in: env.screenVisibleFrame, pixelsPerUnit: pixelsPerUnit)
+        let blendedX = position.x + (cornerAnchor.x - position.x) * 0.32
+        let rawTarget: CGPoint
+        switch env.dockOrientation {
+        case .bottom:
+            rawTarget = CGPoint(x: blendedX, y: max(safe.minY + 12.0, cornerAnchor.y))
+        case .left:
+            rawTarget = CGPoint(x: safe.minX + 36.0, y: position.y + (cornerAnchor.y - position.y) * 0.32)
+        case .right:
+            rawTarget = CGPoint(x: safe.maxX - 36.0, y: position.y + (cornerAnchor.y - position.y) * 0.32)
+        }
+        // Keep the single exit jump comfortably within ~150pt so the landing arc looks athletic and natural
+        let dx = Double(rawTarget.x - position.x)
+        let dy = Double(rawTarget.y - position.y)
+        let dist = hypot(dx, dy)
+        let clampedPoint: CGPoint
+        if dist > 150.0 {
+            let scale = 150.0 / dist
+            clampedPoint = CGPoint(
+                x: position.x + CGFloat(dx * scale),
+                y: position.y + CGFloat(dy * scale)
+            )
+        } else {
+            clampedPoint = rawTarget
+        }
+        return CGPoint(
+            x: min(max(clampedPoint.x, safe.minX), safe.maxX).rounded(),
+            y: min(max(clampedPoint.y, safe.minY), safe.maxY).rounded()
+        )
+    }
+
     private func handleFollowModeTransition(from oldMode: CursorFollowMode, to newMode: CursorFollowMode) {
         let preservingRecallPounce = (oldMode == .cornerRest && newMode != .cornerRest && pendingCornerRecallPounce)
+        cancelCornerActivity()
+        cornerScheduler.reset()
+        cornerWantsNap = false
+        cornerNextActivityDelay = cornerPRNG.nextDouble(in: 3.4...4.8)
         isAvoidingTypingInput = false
         typingAvoidanceZone = nil
         typingAvoidanceAnchor = nil
@@ -1921,8 +2744,7 @@ public final class CatStateMachine: @unchecked Sendable {
     }
 
     private func isPointerNearCornerCat(_ point: CGPoint) -> Bool {
-        let cornerDist = hypot(Double(cornerAnchor.x - position.x), Double(cornerAnchor.y - position.y))
-        guard cornerDist <= 24.0 else { return false }
+        if currentClip == .jump { return false }
         let visualCenter = CGPoint(
             x: position.x,
             y: position.y - CGFloat(pixelsPerUnit * 0.15)
@@ -1932,6 +2754,7 @@ public final class CatStateMachine: @unchecked Sendable {
     }
 
     private func triggerCornerInPlaceTap(clip: CatClip, intensity: Float) {
+        cancelCornerActivity()
         idleDuration = 0
         cornerPhaseElapsed = 0
         cornerRecallTrackTime = 0
@@ -2050,6 +2873,7 @@ public final class CatStateMachine: @unchecked Sendable {
             stats.oscSpan >= 180.0 &&
             stats.totalPath >= 450.0 &&
             stats.avgSpeed >= 900.0 {
+            cancelCornerActivity()
             activeOneShot = nil
             isAutonomousCornerWake = false
             isFascinatedTracking = true
@@ -2077,12 +2901,13 @@ public final class CatStateMachine: @unchecked Sendable {
         if config.reactToShake &&
             activeOneShot != .spinAndFall &&
             activeOneShot != .purrAndTurn &&
-            perchState == .settled &&
+            (perchState == .settled || isCornerActivityActive) &&
             isPointerNearCornerCat(pointerPosition) &&
             stats.reversals >= 3 &&
             stats.oscSpan <= 90.0 &&
             stats.totalPath >= 120.0 &&
             stats.avgSpeed >= 220.0 {
+            cancelCornerActivity()
             shakeCooldown = 2.0
             idleDuration = 0
             cornerPhaseElapsed = 0
@@ -2370,9 +3195,11 @@ public final class CatStateMachine: @unchecked Sendable {
         groundPos: (x: Double, z: Double),
         yawVel: Double
     ) {
+        let dockGazeTarget = isCornerRestMode ? cornerDockGazeTarget : nil
+        let hasDockGaze = dockGazeTarget != nil
         let isIdleLike = (currentClip == .idle || (currentClip == .walk && perchState == .walkingToPerch)) && activeOneShot == nil && !isDragging && rollStage == .inactive
         let sitGazeWeight: Double = isAvoidingTypingInput ? 0.55 : 0.25
-        let targetW: Double = isIdleLike ? 1.0 : ((currentClip == .sit || currentClip == .loading) ? sitGazeWeight : 0.0)
+        let targetW: Double = (isIdleLike || hasDockGaze) ? 1.0 : ((currentClip == .sit || currentClip == .loading) ? sitGazeWeight : 0.0)
         gazeWeight += (targetW - gazeWeight) * (1.0 - exp(-dt / 0.09))
 
         // Tail angular inertia spring (4 substeps matching `controller.js`)
@@ -2386,10 +3213,12 @@ public final class CatStateMachine: @unchecked Sendable {
         pose.tail.side -= tailLag * 0.6
         pose.tail.curlSide -= tailLag * 1.5
 
-        // Gentle cursor / typing-focus gaze when not overridden by fascinated tracking
+        // Gentle cursor / typing-focus / Dock-target gaze when not overridden by fascinated tracking
         if !isFascinatedTracking && gazeWeight > 0.01 {
             let ptrG: (x: Double, z: Double)
-            if isAvoidingTypingInput, let focusPt = typingAvoidanceZone?.focusPoint {
+            if let dockTarget = dockGazeTarget {
+                ptrG = rawScreenPointToGroundRig(dockTarget)
+            } else if isAvoidingTypingInput, let focusPt = typingAvoidanceZone?.focusPoint {
                 ptrG = rawScreenPointToGroundRig(focusPt)
             } else {
                 ptrG = pointerToGroundRig(pointerPosition)
@@ -2400,8 +3229,8 @@ public final class CatStateMachine: @unchecked Sendable {
             var wantYaw = 0.0
             var wantEx = 0.0
             var wantEy = 0.0
-            let canTrackGaze = isIdleLike || (isAvoidingTypingInput && currentClip == .sit)
-            if canTrackGaze && dist > 0.5 * CatRigSpec.pawReachRigUnits {
+            let canTrackGaze = isIdleLike || (isAvoidingTypingInput && currentClip == .sit) || hasDockGaze
+            if canTrackGaze && (hasDockGaze || dist > 0.5 * CatRigSpec.pawReachRigUnits) {
                 let rel = Self.shortestAngleDelta(from: yaw, to: atan2(dx, dz))
                 wantYaw = min(0.85, max(-0.85, rel)) * (abs(rel) > 2.6 ? 0.3 : 1.0)
                 wantEx = min(1.0, max(-1.0, rel * 1.4))

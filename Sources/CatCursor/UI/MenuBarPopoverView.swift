@@ -100,6 +100,7 @@ public struct MenuBarPopoverView: View {
     @ObservedObject public var settings: AppSettings
     public let isAccessibilityTrusted: Bool
     public let onTriggerClip: (CatClip) -> Void
+    public let onTriggerCornerActivity: (CornerActivityKind) -> Void
     public let onOpenInspector: () -> Void
     public let onOpenAccessibility: () -> Void
     public let onQuit: () -> Void
@@ -311,37 +312,87 @@ public struct MenuBarPopoverView: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                Text(l10n.targetDot)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(CatTheme.text)
-                Spacer()
-                ForEach(PointerDotStyle.allCases) { style in
-                    let active = settings.pointerDotStyle == style
+            if settings.followMode.followsCursor {
+                HStack(spacing: 6) {
+                    Text(l10n.targetDot)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(CatTheme.text)
+                    Spacer()
+                    ForEach(PointerDotStyle.allCases) { style in
+                        let active = settings.pointerDotStyle == style
+                        Button {
+                            settings.pointerDotStyle = style
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: style == .off ? "circle.slash" : (style == .classic ? "circle.inset.filled" : "scope"))
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(style.localizedName(in: settings.language))
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                active
+                                    ? (style == .laser ? Color(red: 0.94, green: 0.24, blue: 0.24) : CatTheme.ink)
+                                    : CatTheme.ground,
+                                in: Capsule()
+                            )
+                            .foregroundStyle(active ? Color.white : CatTheme.text)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Text(l10n.cornerPlayTitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(CatTheme.text)
+                    Spacer()
                     Button {
-                        settings.pointerDotStyle = style
+                        settings.cornerPlayEnabled.toggle()
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: style == .off ? "circle.slash" : (style == .classic ? "circle.inset.filled" : "scope"))
+                        HStack(spacing: 5) {
+                            Image(systemName: "pawprint.fill")
                                 .font(.system(size: 10, weight: .bold))
-                            Text(style.localizedName(in: settings.language))
+                            Text(l10n.cornerPlayAuto)
                                 .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                            Circle()
+                                .fill(settings.cornerPlayEnabled ? CatTheme.amber : CatTheme.line)
+                                .frame(width: 7, height: 7)
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(
-                            active
-                                ? (style == .laser ? Color(red: 0.94, green: 0.24, blue: 0.24) : CatTheme.ink)
-                                : CatTheme.ground,
+                            settings.cornerPlayEnabled ? CatTheme.amber.opacity(0.18) : CatTheme.ground,
                             in: Capsule()
                         )
-                        .foregroundStyle(active ? Color.white : CatTheme.text)
+                        .overlay(
+                            Capsule()
+                                .stroke(settings.cornerPlayEnabled ? CatTheme.amber.opacity(0.55) : Color.clear, lineWidth: 1)
+                        )
+                        .foregroundStyle(settings.cornerPlayEnabled ? CatTheme.ink : CatTheme.text)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onTriggerCornerActivity(.dockHopping)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "dock.rectangle")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(l10n.cornerPlayDockHop)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(CatTheme.ground, in: Capsule())
+                        .foregroundStyle(CatTheme.ink)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .disabled(!settings.followMode.followsCursor)
-            .opacity(settings.followMode.followsCursor ? 1.0 : 0.45)
         }
         .padding(11)
         .background(CatTheme.paper, in: RoundedRectangle(cornerRadius: 16, style: .continuous))

@@ -1,11 +1,12 @@
 import Foundation
 import CoreGraphics
 
-/// All animation clips matching the cat-cursor-xi.vercel.app CatClips catalog (plus Drag).
+/// All animation clips matching the cat-cursor-xi.vercel.app CatClips catalog (plus Drag & Jump).
 public enum CatClip: String, CaseIterable, Codable, Sendable, Identifiable {
     case idle
     case walk
     case run
+    case jump
     case sit
     case loading
     case lieDown
@@ -28,6 +29,7 @@ public enum CatClip: String, CaseIterable, Codable, Sendable, Identifiable {
         case .idle: return "Idle"
         case .walk: return "Walk"
         case .run: return "Run"
+        case .jump: return "Jump"
         case .sit: return "Sit"
         case .loading: return "Loading"
         case .lieDown: return "Lie down"
@@ -45,12 +47,13 @@ public enum CatClip: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Exact logical frame count from cat-cursor-xi.vercel.app `CatClips`.
+    /// Exact logical frame count from cat-cursor-xi.vercel.app `CatClips` (plus Jump).
     public var frameCount: Int {
         switch self {
         case .idle: return 32
         case .walk: return 16
         case .run: return 12
+        case .jump: return 24
         case .sit: return 32
         case .loading: return 32
         case .lieDown: return 32
@@ -68,12 +71,13 @@ public enum CatClip: String, CaseIterable, Codable, Sendable, Identifiable {
         }
     }
 
-    /// Exact playback duration in seconds from cat-cursor-xi.vercel.app `CatClips`.
+    /// Exact playback duration in seconds from cat-cursor-xi.vercel.app `CatClips` (plus Jump).
     public var duration: Double {
         switch self {
         case .idle: return 4.0
         case .walk: return 0.72
         case .run: return 0.44
+        case .jump: return 0.74
         case .sit: return 4.0
         case .loading: return 3.2
         case .lieDown: return 2.1
@@ -96,7 +100,7 @@ public enum CatClip: String, CaseIterable, Codable, Sendable, Identifiable {
         switch self {
         case .idle, .walk, .run, .sit, .loading, .sleep, .stretch, .roll, .drag:
             return true
-        case .lieDown, .wakeUp, .leftPaw, .rightPaw, .bothPaws, .spinAndFall, .purrAndTurn, .meow:
+        case .jump, .lieDown, .wakeUp, .leftPaw, .rightPaw, .bothPaws, .spinAndFall, .purrAndTurn, .meow:
             return false
         }
     }
